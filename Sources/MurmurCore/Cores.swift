@@ -1,74 +1,130 @@
 import Foundation
 
-/// A mono sound generator. One instance renders one channel.
+/// A stereo sound generator. Everything here runs on the audio thread:
+/// no allocation, no locks, no Objective-C.
 public protocol SoundCore: AnyObject {
-    func fill(_ out: UnsafeMutablePointer<Float>, count: Int)
+    func fill(_ l: UnsafeMutablePointer<Float>, _ r: UnsafeMutablePointer<Float>, count: Int)
 }
 
 // MARK: - Colored noise
 
 final class WhiteCore: SoundCore {
-    private var rng: Rand
-    init(sr: Float, seed: UInt64) { rng = Rand(seed: seed) }
+    private var rl: Rand, rr: Rand
+    init(sr: Float, seed: UInt64) { rl = Rand(seed: seed); rr = Rand(seed: seed &+ 101) }
 
-    func fill(_ out: UnsafeMutablePointer<Float>, count: Int) {
-        for i in 0..<count { out[i] = rng.bipolar() }
+    func fill(_ l: UnsafeMutablePointer<Float>, _ r: UnsafeMutablePointer<Float>, count: Int) {
+        for i in 0..<count { l[i] = rl.bipolar(); r[i] = rr.bipolar() }
     }
 }
 
 final class PinkCore: SoundCore {
-    private var rng: Rand
-    private var pink = PinkFilter()
-    init(sr: Float, seed: UInt64) { rng = Rand(seed: seed) }
+    private var rl: Rand, rr: Rand
+    private var pl = PinkFilter(), pr = PinkFilter()
+    init(sr: Float, seed: UInt64) { rl = Rand(seed: seed); rr = Rand(seed: seed &+ 101) }
 
-    func fill(_ out: UnsafeMutablePointer<Float>, count: Int) {
-        for i in 0..<count { out[i] = pink.process(rng.bipolar()) }
+    func fill(_ l: UnsafeMutablePointer<Float>, _ r: UnsafeMutablePointer<Float>, count: Int) {
+        for i in 0..<count { l[i] = pl.process(rl.bipolar()); r[i] = pr.process(rr.bipolar()) }
     }
 }
 
 final class BrownCore: SoundCore {
-    private var rng: Rand
-    private var last: Float = 0
-    init(sr: Float, seed: UInt64) { rng = Rand(seed: seed) }
+    private var rl: Rand, rr: Rand
+    private var zl: Float = 0, zr: Float = 0
+    init(sr: Float, seed: UInt64) { rl = Rand(seed: seed); rr = Rand(seed: seed &+ 101) }
 
-    func fill(_ out: UnsafeMutablePointer<Float>, count: Int) {
+    func fill(_ l: UnsafeMutablePointer<Float>, _ r: UnsafeMutablePointer<Float>, count: Int) {
         for i in 0..<count {
-            last = (last + 0.02 * rng.bipolar()) / 1.02
-            out[i] = last
+            zl = (zl + 0.02 * rl.bipolar()) / 1.02
+            zr = (zr + 0.02 * rr.bipolar()) / 1.02
+            l[i] = zl
+            r[i] = zr
         }
     }
 }
 
 // MARK: - Rain
 
+/// Rain = a dense sheet of noise, thousands of tiny drops, a few heavier drops
+/// that ring, and slow intensity changes. Drops are placed across the stereo field.
 final class RainCore: SoundCore {
+    private struct Drop {
+        var filter: SVF
+        var gl: Float = 0.7
+        var gr: Float = 0.7
+    }
+
     private var rng: Rand
-    private var hissLow: OnePole
-    private var hissHigh: OnePole
-    private var body: OnePole
-    private var drops: SVF
-    private let dropRate: Float
+    private var rl: Rand, rr: Rand
+    private var pinkL = PinkFilter(), pinkR = PinkFilter()
+    private var sheetHpL: OnePole, sheetHpR: OnePole
+    private var sheetLpL: OnePole, sheetLpR: OnePole
+    private var airL: OnePole, airR: OnePole
+    private var intensity: Wander
+    private var drops: [Drop]
+    private var next = 0
+    private let fineRate: Float, mediumRate: Float, closeRate: Float
 
     init(sr: Float, seed: UInt64) {
         rng = Rand(seed: seed)
-        hissLow = OnePole(cutoff: 9000, sr: sr)
-        hissHigh = OnePole(cutoff: 1400, sr: sr)
-        body = OnePole(cutoff: 600, sr: sr)
-        drops = SVF(freq: 3600, damping: 0.4, sr: sr)
-        dropRate = 380 / sr
+        rl = Rand(seed: seed &+ 11)
+        rr = Rand(seed: seed &+ 23)
+        sheetHpL = OnePole(cutoff: 350, sr: sr); sheetHpR = OnePole(cutoff: 350, sr: sr)
+        sheetLpL = OnePole(cutoff: 9_000, sr: sr); sheetLpR = OnePole(cutoff: 9_000, sr: sr)
+        airL = OnePole(cutoff: 3_500, sr: sr); airR = OnePole(cutoff: 3_500, sr: sr)
+        intensity = Wander(hz: 0.05, sr: sr, seed: seed &+ 5)
+        drops = (0..<10).map { _ in Drop(filter: SVF(freq: 3000, damping: 0.3, sr: sr)) }
+        fineRate = 340 / sr
+        mediumRate = 48 / sr
+        closeRate = 2.4 / sr
     }
 
-    func fill(_ out: UnsafeMutablePointer<Float>, count: Int) {
+    private func trigger(freq: ClosedRange<Float>, damping: Float, amp: Float) -> (Int, Float) {
+        let idx = next
+        next = (next + 1) % drops.count
+        let f = rng.range(freq.lowerBound, freq.upperBound)
+        drops[idx].filter.set(f)
+        drops[idx].filter.setDamping(damping)
+        let g = panGains(rng.bipolar() * 0.9)
+        drops[idx].gl = g.l
+        drops[idx].gr = g.r
+        // Normalise so the ring peaks at about `amp` regardless of frequency.
+        return (idx, amp / max(drops[idx].filter.f, 0.05))
+    }
+
+    private func rollDrops() -> (Int, Float)? {
+        if rng.chance(fineRate) {
+            let u = rng.unit()
+            return trigger(freq: 2600...7000, damping: 0.45, amp: 0.05 + 0.2 * u * u)
+        }
+        if rng.chance(mediumRate) {
+            return trigger(freq: 1300...3200, damping: 0.22, amp: 0.15 + 0.35 * rng.unit())
+        }
+        if rng.chance(closeRate) {
+            return trigger(freq: 700...1700, damping: 0.07, amp: 0.45 + 0.4 * rng.unit())
+        }
+        return nil
+    }
+
+    func fill(_ l: UnsafeMutablePointer<Float>, _ r: UnsafeMutablePointer<Float>, count: Int) {
         for i in 0..<count {
-            let w = rng.bipolar()
-            let hiss = hissHigh.hp(hissLow.lp(w))
-            var impulse: Float = 0
-            if rng.chance(dropRate) {
-                let u = rng.unit()
-                impulse = u * u * 2.2
+            let gain = 1 + 0.18 * intensity.next()
+            let wl = rl.bipolar(), wr = rr.bipolar()
+            var outL = (sheetLpL.lp(sheetHpL.hp(pinkL.process(wl))) * 1.1 + airL.hp(wl) * 0.035) * gain
+            var outR = (sheetLpR.lp(sheetHpR.hp(pinkR.process(wr))) * 1.1 + airR.hp(wr) * 0.035) * gain
+
+            var hit = -1
+            var hitAmp: Float = 0
+            if let (idx, a) = rollDrops() { hit = idx; hitAmp = a }
+            for v in 0..<drops.count {
+                let x: Float = v == hit ? hitAmp : 0
+                if x == 0 && drops[v].filter.isQuiet { continue }
+                drops[v].filter.run(x)
+                let s = drops[v].filter.band
+                outL += s * drops[v].gl
+                outR += s * drops[v].gr
             }
-            drops.run(impulse)
-            out[i] = hiss * 0.55 + body.lp(w) * 0.25 + drops.band * 0.6
+            l[i] = outL
+            r[i] = outR
         }
     }
 }
@@ -76,120 +132,237 @@ final class RainCore: SoundCore {
 // MARK: - Wind
 
 final class WindCore: SoundCore {
-    private var rng: Rand
-    private var pink = PinkFilter()
-    private var filter: SVF
-    private var gustA: Osc
-    private var gustB: Osc
+    private var rl: Rand, rr: Rand
+    private var pinkL = PinkFilter(), pinkR = PinkFilter()
+    private var fl: SVF, fr: SVF
+    private var whistle: SVF
+    private var gustCommon: Wander, gustFast: Wander
+    private var gustL: Wander, gustR: Wander
+    private var whistlePitch: Wander
+    private var whistleNoise: Rand
 
     init(sr: Float, seed: UInt64) {
-        rng = Rand(seed: seed)
-        filter = SVF(freq: 400, damping: 0.5, sr: sr)
-        gustA = Osc(hz: 0.071, sr: sr, phase: rng.unit())
-        gustB = Osc(hz: 0.137, sr: sr, phase: rng.unit())
+        rl = Rand(seed: seed)
+        rr = Rand(seed: seed &+ 7)
+        whistleNoise = Rand(seed: seed &+ 13)
+        fl = SVF(freq: 400, damping: 0.5, sr: sr)
+        fr = SVF(freq: 400, damping: 0.5, sr: sr)
+        whistle = SVF(freq: 1000, damping: 0.06, sr: sr)
+        gustCommon = Wander(hz: 0.09, sr: sr, seed: seed &+ 1)
+        gustFast = Wander(hz: 0.4, sr: sr, seed: seed &+ 2)
+        gustL = Wander(hz: 0.17, sr: sr, seed: seed &+ 3)
+        gustR = Wander(hz: 0.17, sr: sr, seed: seed &+ 4)
+        whistlePitch = Wander(hz: 0.11, sr: sr, seed: seed &+ 5)
     }
 
-    func fill(_ out: UnsafeMutablePointer<Float>, count: Int) {
+    func fill(_ l: UnsafeMutablePointer<Float>, _ r: UnsafeMutablePointer<Float>, count: Int) {
         for i in 0..<count {
-            let gust = 0.5 + 0.5 * (0.6 * gustA.next() + 0.4 * gustB.next())
-            filter.set(220 + 650 * gust)
-            filter.run(pink.process(rng.bipolar()))
-            out[i] = filter.band * (0.2 + 0.8 * gust * gust)
+            let common = 0.7 * gustCommon.next() + 0.3 * gustFast.next()
+            let gl = min(max(0.5 + 0.8 * (common * 0.75 + gustL.next() * 0.25), 0), 1)
+            let gr = min(max(0.5 + 0.8 * (common * 0.75 + gustR.next() * 0.25), 0), 1)
+
+            fl.set(200 + 700 * gl)
+            fr.set(200 + 700 * gr)
+            fl.run(pinkL.process(rl.bipolar()))
+            fr.run(pinkR.process(rr.bipolar()))
+
+            // A faint, slowly moving whistle that only speaks up in strong gusts.
+            whistle.set(780 + 520 * (0.5 + 0.5 * whistlePitch.next()))
+            whistle.run(whistleNoise.bipolar() * 0.05)
+            let gMax = max(gl, gr)
+            let w = whistle.band * gMax * gMax * gMax * 0.12
+
+            l[i] = fl.band * (0.15 + 0.85 * gl * gl) + w
+            r[i] = fr.band * (0.15 + 0.85 * gr * gr) + w * 0.8
         }
     }
 }
 
 // MARK: - Waves
 
+/// Swells with a different amplitude each time, a foam hiss that follows the
+/// crest, and a small delay between the left and right ear so waves travel.
 final class WavesCore: SoundCore {
-    private var rng: Rand
-    private var pink = PinkFilter()
-    private var filter: SVF
-    private var drift: Osc
-    private var swell: Float
-    private let period: Float
+    private var rl: Rand, rr: Rand, rf: Rand
+    private var pinkL = PinkFilter(), pinkR = PinkFilter()
+    private var fl: SVF, fr: SVF
+    private var foamHpL: OnePole, foamHpR: OnePole
+    private var foamLpL: OnePole, foamLpR: OnePole
+    private var period: Wander
+    private var phase: Float
+    private var amp: Float = 0.8
     private let sr: Float
+    private let baseSeconds: Float = 9
 
     init(sr: Float, seed: UInt64) {
-        rng = Rand(seed: seed)
         self.sr = sr
-        filter = SVF(freq: 400, damping: 1.4, sr: sr)
-        drift = Osc(hz: 0.043, sr: sr, phase: rng.unit())
-        swell = rng.unit()
-        period = 9.5
+        rl = Rand(seed: seed)
+        rr = Rand(seed: seed &+ 3)
+        rf = Rand(seed: seed &+ 9)
+        fl = SVF(freq: 400, damping: 1.4, sr: sr)
+        fr = SVF(freq: 400, damping: 1.4, sr: sr)
+        foamHpL = OnePole(cutoff: 1800, sr: sr); foamHpR = OnePole(cutoff: 1800, sr: sr)
+        foamLpL = OnePole(cutoff: 7000, sr: sr); foamLpR = OnePole(cutoff: 7000, sr: sr)
+        period = Wander(hz: 0.03, sr: sr, seed: seed &+ 2)
+        var start = Rand(seed: seed &+ 4)
+        phase = start.unit()
     }
 
-    func fill(_ out: UnsafeMutablePointer<Float>, count: Int) {
+    @inline(__always) private func envelope(_ p: Float) -> Float {
+        var q = p
+        if q < 0 { q += 1 }
+        let e0 = 0.5 + 0.5 * sinf(2 * Float.pi * q - Float.pi / 2)
+        return e0 * e0 * (0.55 + 0.45 * e0)
+    }
+
+    func fill(_ l: UnsafeMutablePointer<Float>, _ r: UnsafeMutablePointer<Float>, count: Int) {
         for i in 0..<count {
-            swell += (1 + 0.18 * drift.next()) / (period * sr)
-            if swell >= 1 { swell -= 1 }
-            let e0 = 0.5 + 0.5 * sinf(2 * Float.pi * swell - Float.pi / 2)
-            let env = e0 * e0 * (0.55 + 0.45 * e0)
-            filter.set(260 + 3400 * env)
-            filter.run(pink.process(rng.bipolar()) + rng.bipolar() * 0.3)
-            out[i] = filter.low * (0.1 + 0.9 * env)
+            phase += 1 / ((baseSeconds * (1 + 0.22 * period.next())) * sr)
+            if phase >= 1 {
+                phase -= 1
+                amp = 0.55 + 0.45 * rf.unit()
+            }
+            let envL = envelope(phase) * amp
+            let envR = envelope(phase - 0.06) * amp
+            let foamEnvL = envelope(phase - 0.14) * amp
+            let foamEnvR = envelope(phase - 0.2) * amp
+
+            fl.set(240 + 3200 * envL)
+            fr.set(240 + 3200 * envR)
+            fl.run(pinkL.process(rl.bipolar()) + rl.bipolar() * 0.25)
+            fr.run(pinkR.process(rr.bipolar()) + rr.bipolar() * 0.25)
+
+            let foamL = foamLpL.lp(foamHpL.hp(rf.bipolar()))
+            let foamR = foamLpR.lp(foamHpR.hp(rf.bipolar()))
+            l[i] = fl.low * (0.1 + 0.9 * envL) + foamL * foamEnvL * foamEnvL * 0.35
+            r[i] = fr.low * (0.1 + 0.9 * envR) + foamR * foamEnvR * foamEnvR * 0.35
         }
     }
 }
 
 // MARK: - Campfire
 
+/// A warm breathing bed with individual crackles. Each crackle is its own
+/// band-limited burst with its own tone, length and position.
 final class FireCore: SoundCore {
-    private var rng: Rand
-    private var rumble: OnePole
-    private var hiss: OnePole
-    private var crackHigh: OnePole
-    private var popLow: OnePole
-    private var crackEnv: Float = 0
-    private var popEnv: Float = 0
-    private var brown: Float = 0
-    private let crackDecay: Float
-    private let popDecay: Float
-    private let crackRate: Float
-    private let tickRate: Float
-    private let popRate: Float
-
-    init(sr: Float, seed: UInt64) {
-        rng = Rand(seed: seed)
-        rumble = OnePole(cutoff: 140, sr: sr)
-        hiss = OnePole(cutoff: 3200, sr: sr)
-        crackHigh = OnePole(cutoff: 1800, sr: sr)
-        popLow = OnePole(cutoff: 2400, sr: sr)
-        crackDecay = decayCoef(seconds: 0.012, sr: sr)
-        popDecay = decayCoef(seconds: 0.03, sr: sr)
-        crackRate = 16 / sr
-        tickRate = 110 / sr
-        popRate = 1.4 / sr
+    private struct Crack {
+        var env: Float = 0
+        var decay: Float = 0.99
+        var hp: OnePole
+        var lp: OnePole
+        var gl: Float = 0.7
+        var gr: Float = 0.7
     }
 
-    func fill(_ out: UnsafeMutablePointer<Float>, count: Int) {
-        for i in 0..<count {
-            let w = rng.bipolar()
-            if rng.chance(crackRate) {
-                let u = rng.unit()
-                crackEnv = max(crackEnv, 0.25 + 0.75 * u * u)
-            }
-            if rng.chance(tickRate) { crackEnv = max(crackEnv, 0.04 + 0.1 * rng.unit()) }
-            if rng.chance(popRate) { popEnv = 0.6 + 0.4 * rng.unit() }
+    private var rng: Rand
+    private var rl: Rand, rr: Rand
+    private var rumbleL: OnePole, rumbleR: OnePole
+    private var hissL: OnePole, hissR: OnePole
+    private var brownL: Float = 0, brownR: Float = 0
+    private var flicker: Wander
+    private var cracks: [Crack]
+    private var next = 0
+    private var burstLeft = 0
+    private var burstCountdown = 0
+    private let sr: Float
+    private let crackRate: Float, tickRate: Float, popRate: Float
 
-            brown = (brown + 0.04 * w) / 1.04
-            let bed = rumble.lp(brown * 6 + w * 0.2) * 1.2 + hiss.lp(w) * 0.05
-            let crack = crackHigh.hp(rng.bipolar()) * crackEnv
-            let pop = popLow.lp(rng.bipolar()) * popEnv * 1.4
-            crackEnv *= crackDecay
-            popEnv *= popDecay
-            out[i] = bed + crack * 0.45 + pop * 0.6
+    init(sr: Float, seed: UInt64) {
+        self.sr = sr
+        rng = Rand(seed: seed)
+        rl = Rand(seed: seed &+ 5)
+        rr = Rand(seed: seed &+ 17)
+        rumbleL = OnePole(cutoff: 150, sr: sr)
+        rumbleR = OnePole(cutoff: 150, sr: sr)
+        hissL = OnePole(cutoff: 3000, sr: sr)
+        hissR = OnePole(cutoff: 3000, sr: sr)
+        flicker = Wander(hz: 1.3, sr: sr, seed: seed &+ 2)
+        cracks = (0..<8).map { _ in Crack(hp: OnePole(cutoff: 1500, sr: sr), lp: OnePole(cutoff: 5000, sr: sr)) }
+        crackRate = 9 / sr
+        tickRate = 80 / sr
+        popRate = 1.1 / sr
+    }
+
+    private func spawn(kind: Int) {
+        let idx = next
+        next = (next + 1) % cracks.count
+        let u = rng.unit()
+        switch kind {
+        case 0: // sharp crackle
+            let hp = rng.range(900, 3200)
+            cracks[idx].hp.setCutoff(hp, sr: sr)
+            cracks[idx].lp.setCutoff(min(hp * rng.range(1.8, 3.2), 6500), sr: sr)
+            cracks[idx].decay = decayCoef(seconds: rng.range(0.004, 0.02), sr: sr)
+            cracks[idx].env = 0.25 + 0.75 * u * u
+        case 1: // tiny tick
+            cracks[idx].hp.setCutoff(rng.range(1800, 3400), sr: sr)
+            cracks[idx].lp.setCutoff(6500, sr: sr)
+            cracks[idx].decay = decayCoef(seconds: rng.range(0.001, 0.004), sr: sr)
+            cracks[idx].env = 0.05 + 0.12 * u
+        default: // woody pop
+            cracks[idx].hp.setCutoff(rng.range(150, 350), sr: sr)
+            cracks[idx].lp.setCutoff(rng.range(900, 1700), sr: sr)
+            cracks[idx].decay = decayCoef(seconds: rng.range(0.03, 0.07), sr: sr)
+            cracks[idx].env = 0.6 + 0.4 * u
+        }
+        let g = panGains(rng.bipolar() * 0.85)
+        cracks[idx].gl = g.l
+        cracks[idx].gr = g.r
+    }
+
+    func fill(_ l: UnsafeMutablePointer<Float>, _ r: UnsafeMutablePointer<Float>, count: Int) {
+        for i in 0..<count {
+            if rng.chance(crackRate) {
+                spawn(kind: 0)
+                if rng.chance(0.4) {
+                    burstLeft = 1 + Int(rng.unit() * 3)
+                    burstCountdown = Int(rng.range(0.004, 0.03) * sr)
+                }
+            }
+            if rng.chance(tickRate) { spawn(kind: 1) }
+            if rng.chance(popRate) { spawn(kind: 2) }
+            if burstLeft > 0 {
+                burstCountdown -= 1
+                if burstCountdown <= 0 {
+                    spawn(kind: 0)
+                    cracks[(next + cracks.count - 1) % cracks.count].env *= 0.5
+                    burstLeft -= 1
+                    burstCountdown = Int(rng.range(0.004, 0.035) * sr)
+                }
+            }
+
+            let wl = rl.bipolar(), wr = rr.bipolar()
+            brownL = (brownL + 0.04 * wl) / 1.04
+            brownR = (brownR + 0.04 * wr) / 1.04
+            let breathe = 1 + 0.25 * flicker.next()
+            var outL = (rumbleL.lp(brownL * 6 + wl * 0.15) * 0.5 + hissL.lp(wl) * 0.07) * breathe
+            var outR = (rumbleR.lp(brownR * 6 + wr * 0.15) * 0.5 + hissR.lp(wr) * 0.07) * breathe
+
+            for c in 0..<cracks.count {
+                if cracks[c].env < 0.0004 { continue }
+                let n = rng.bipolar()
+                let s = cracks[c].lp.lp(cracks[c].hp.hp(n)) * cracks[c].env
+                cracks[c].env *= cracks[c].decay
+                outL += s * cracks[c].gl * 0.9
+                outR += s * cracks[c].gr * 0.9
+            }
+            l[i] = outL
+            r[i] = outR
         }
     }
 }
 
 // MARK: - Thunder
 
+/// Distant storms: a sharp crack when close, then rolling, uneven rumble
+/// that is wide in the stereo field.
 final class ThunderCore: SoundCore {
     private var rng: Rand
-    private var low1: OnePole
-    private var low2: OnePole
-    private var mid: OnePole
+    private var rl: Rand, rr: Rand, rc: Rand
+    private var low1L: OnePole, low2L: OnePole, midL: OnePole
+    private var low1R: OnePole, low2R: OnePole, midR: OnePole
+    private var crackHp: OnePole, crackLp: OnePole
+    private var rough: Wander
     private var env: Float = 0
     private var peak: Float = 0
     private var attacking = false
@@ -197,36 +370,53 @@ final class ThunderCore: SoundCore {
     private var rolls = 0
     private var countdown: Int
     private var rollCountdown = 0
-    private let attackCoef: Float
+    private var crackEnv: Float = 0
+    private var crackGain: (l: Float, r: Float) = (0.7, 0.7)
+    private var attackCoef: Float
     private let decay: Float
+    private let crackDecay: Float
     private let sr: Float
+    private var closeness: Float = 0
 
     init(sr: Float, seed: UInt64) {
-        rng = Rand(seed: seed)
         self.sr = sr
-        low1 = OnePole(cutoff: 120, sr: sr)
-        low2 = OnePole(cutoff: 160, sr: sr)
-        mid = OnePole(cutoff: 500, sr: sr)
+        rng = Rand(seed: seed)
+        rl = Rand(seed: seed &+ 3)
+        rr = Rand(seed: seed &+ 7)
+        rc = Rand(seed: seed &+ 11)
+        low1L = OnePole(cutoff: 120, sr: sr); low2L = OnePole(cutoff: 160, sr: sr); midL = OnePole(cutoff: 500, sr: sr)
+        low1R = OnePole(cutoff: 120, sr: sr); low2R = OnePole(cutoff: 160, sr: sr); midR = OnePole(cutoff: 500, sr: sr)
+        crackHp = OnePole(cutoff: 600, sr: sr)
+        crackLp = OnePole(cutoff: 3200, sr: sr)
+        rough = Wander(hz: 0.9, sr: sr, seed: seed &+ 5)
         attackCoef = 1 - decayCoef(seconds: 0.35, sr: sr)
-        decay = decayCoef(seconds: 2.4, sr: sr)
-        countdown = Int(rng.range(3, 8) * sr)
+        decay = decayCoef(seconds: 2.6, sr: sr)
+        crackDecay = decayCoef(seconds: 0.07, sr: sr)
+        countdown = Int(rng.range(2.5, 6) * sr)
     }
 
-    func fill(_ out: UnsafeMutablePointer<Float>, count: Int) {
+    func fill(_ l: UnsafeMutablePointer<Float>, _ r: UnsafeMutablePointer<Float>, count: Int) {
         for i in 0..<count {
             countdown -= 1
             if countdown <= 0 {
                 level = 0.55 + 0.45 * rng.unit()
+                closeness = rng.unit()
                 rolls = 2 + Int(rng.unit() * 3)
                 rollCountdown = 0
                 countdown = Int(rng.range(14, 38) * sr)
+                let a = panGains(rng.bipolar() * 0.7)
+                crackGain = (a.l, a.r)
+                attackCoef = 1 - decayCoef(seconds: 0.08 + 0.3 * (1 - closeness), sr: sr)
+                midL.setCutoff(300 + 900 * closeness, sr: sr)
+                midR.setCutoff(300 + 900 * closeness, sr: sr)
             }
             if rolls > 0 {
                 rollCountdown -= 1
                 if rollCountdown <= 0 {
                     peak = level * rng.range(0.6, 1.0)
                     attacking = true
-                    level *= 0.78
+                    if closeness > 0.55 && rolls >= 2 { crackEnv = (closeness - 0.4) * 1.6 }
+                    level *= 0.76
                     rolls -= 1
                     rollCountdown = Int(rng.range(0.7, 2.2) * sr)
                 }
@@ -237,153 +427,327 @@ final class ThunderCore: SoundCore {
             } else {
                 env *= decay
             }
-            let w = rng.bipolar()
-            let rumble = low2.lp(low1.lp(w))
-            let texture = mid.lp(rng.bipolar())
-            out[i] = (rumble * 6 + texture * 0.7) * (0.06 + env)
+
+            let wobble = 0.82 + 0.18 * rough.next()
+            let shape = (0.05 + env) * wobble
+            let wl = rl.bipolar(), wr = rr.bipolar()
+            let rumbleL = low2L.lp(low1L.lp(wl))
+            let rumbleR = low2R.lp(low1R.lp(wr))
+            var outL = (rumbleL * 6 + midL.lp(rl.bipolar()) * 0.7) * shape
+            var outR = (rumbleR * 6 + midR.lp(rr.bipolar()) * 0.7) * shape
+
+            if crackEnv > 0.0005 {
+                let c = crackLp.lp(crackHp.hp(rc.bipolar())) * crackEnv
+                crackEnv *= crackDecay
+                outL += c * crackGain.l * 0.9
+                outR += c * crackGain.r * 0.9
+            }
+            l[i] = outL
+            r[i] = outR
         }
     }
 }
 
 // MARK: - Forest
 
+/// Wind in leaves plus three birds at different distances, each with its own
+/// phrases (slurred whistles, quick trills, two-note calls).
 final class ForestCore: SoundCore {
+    private struct Bird {
+        var distance: Float          // 0 near ... 1 far
+        var gl: Float, gr: Float
+        var lp: OnePole
+        var gap: Int
+        var notesLeft = 0
+        var noteLen = 1
+        var notePos = 0
+        var f0: Float = 3000
+        var f1: Float = 3000
+        var phase: Float = 0
+        var vib: Float = 0
+        var vibDepth: Float = 0
+        var kind = 0
+        var inGap = true
+    }
+
     private var rng: Rand
-    private var pink = PinkFilter()
-    private var bed: OnePole
-    private var rustle: OnePole
-    private var gust: Osc
+    private var rl: Rand, rr: Rand
+    private var pinkL = PinkFilter(), pinkR = PinkFilter()
+    private var bedL: OnePole, bedR: OnePole
+    private var rustleL: OnePole, rustleR: OnePole
+    private var gustL: Wander, gustR: Wander
+    private var birds: [Bird]
     private let sr: Float
 
-    // Bird state
-    private var gap: Int
-    private var notesLeft = 0
-    private var noteLen = 0
-    private var notePos = 0
-    private var f0: Float = 0
-    private var f1: Float = 0
-    private var phase: Float = 0
-    private var inGap = true
-
     init(sr: Float, seed: UInt64) {
-        rng = Rand(seed: seed)
         self.sr = sr
-        bed = OnePole(cutoff: 800, sr: sr)
-        rustle = OnePole(cutoff: 4500, sr: sr)
-        gust = Osc(hz: 0.09, sr: sr, phase: rng.unit())
-        gap = Int(rng.range(0.5, 3) * sr)
+        rng = Rand(seed: seed)
+        rl = Rand(seed: seed &+ 3)
+        rr = Rand(seed: seed &+ 9)
+        bedL = OnePole(cutoff: 800, sr: sr)
+        bedR = OnePole(cutoff: 800, sr: sr)
+        rustleL = OnePole(cutoff: 4500, sr: sr)
+        rustleR = OnePole(cutoff: 4500, sr: sr)
+        gustL = Wander(hz: 0.11, sr: sr, seed: seed &+ 1)
+        gustR = Wander(hz: 0.11, sr: sr, seed: seed &+ 2)
+        var setup = Rand(seed: seed &+ 99)
+        let placements: [(Float, Float)] = [(-0.75, 0.15), (0.6, 0.45), (0.05, 0.9)]
+        birds = placements.map { pos, dist in
+            let g = panGains(pos)
+            return Bird(distance: dist, gl: g.l, gr: g.r,
+                        lp: OnePole(cutoff: 4800 - 3000 * dist, sr: sr),
+                        gap: Int(setup.range(1.5, 8) * sr))
+        }
     }
 
-    private func startBird() {
-        notesLeft = 2 + Int(rng.unit() * 4)
-        f0 = rng.range(2300, 4200)
-        startNote()
+    private func startPhrase(_ b: inout Bird) {
+        b.kind = Int(rng.unit() * 2.999)
+        switch b.kind {
+        case 0:  // slurred whistles
+            b.notesLeft = 2 + Int(rng.unit() * 4)
+            b.f0 = rng.range(1900, 3200)
+            b.vibDepth = 0
+        case 1:  // trill
+            b.notesLeft = 4 + Int(rng.unit() * 4)
+            b.f0 = rng.range(2600, 3800)
+            b.vibDepth = 0
+        default: // two-note call
+            b.notesLeft = 2
+            b.f0 = rng.range(1300, 2000)
+            b.vibDepth = 0.012
+        }
+        startNote(&b)
     }
 
-    private func startNote() {
-        noteLen = Int(rng.range(0.05, 0.13) * sr)
-        notePos = 0
-        let dir: Float = rng.chance(0.5) ? 1 : -1
-        f1 = f0 * (1 + dir * rng.range(0.1, 0.35))
-        inGap = false
+    private func startNote(_ b: inout Bird) {
+        b.notePos = 0
+        b.inGap = false
+        switch b.kind {
+        case 0:
+            b.noteLen = Int(rng.range(0.09, 0.2) * sr)
+            let dir: Float = rng.chance(0.5) ? 1 : -1
+            b.f1 = b.f0 * (1 + dir * rng.range(0.1, 0.35))
+        case 1:
+            b.noteLen = Int(rng.range(0.035, 0.055) * sr)
+            b.f1 = b.f0 * 1.04
+        default:
+            b.noteLen = Int(rng.range(0.16, 0.26) * sr)
+            b.f1 = b.f0 * (b.notesLeft == 2 ? 0.98 : 0.8)
+        }
     }
 
-    func fill(_ out: UnsafeMutablePointer<Float>, count: Int) {
+    func fill(_ l: UnsafeMutablePointer<Float>, _ r: UnsafeMutablePointer<Float>, count: Int) {
         let twoPi = 2 * Float.pi
         for i in 0..<count {
-            let g = 0.5 + 0.5 * gust.next()
-            let w = rng.bipolar()
-            var s = bed.lp(pink.process(w)) * (0.5 + 0.5 * g) * 1.4
-            s += rustle.hp(w) * 0.02 * g * g
+            let gl = 0.5 + 0.5 * gustL.next()
+            let gr = 0.5 + 0.5 * gustR.next()
+            let wl = rl.bipolar(), wr = rr.bipolar()
+            var outL = bedL.lp(pinkL.process(wl)) * (0.5 + 0.5 * gl) * 0.9 + rustleL.hp(wl) * 0.02 * gl * gl
+            var outR = bedR.lp(pinkR.process(wr)) * (0.5 + 0.5 * gr) * 0.9 + rustleR.hp(wr) * 0.02 * gr * gr
 
-            if inGap {
-                gap -= 1
-                if gap <= 0 {
-                    if notesLeft > 0 { startNote() } else { startBird() }
-                }
-            } else {
-                let t = Float(notePos) / Float(noteLen)
-                let f = f0 + (f1 - f0) * t
-                phase += twoPi * f / sr
-                if phase > twoPi { phase -= twoPi }
-                let a = sinf(Float.pi * t)
-                let env = a * a
-                s += (sinf(phase) + 0.25 * sinf(phase * 2)) * env * 0.22
-                notePos += 1
-                if notePos >= noteLen {
-                    notesLeft -= 1
-                    inGap = true
-                    if notesLeft > 0 {
-                        f0 = f1
-                        gap = Int(rng.range(0.03, 0.09) * sr)
-                    } else {
-                        gap = Int(rng.range(1.2, 6) * sr)
+            for k in 0..<birds.count {
+                var s: Float = 0
+                if birds[k].inGap {
+                    birds[k].gap -= 1
+                    if birds[k].gap <= 0 {
+                        if birds[k].notesLeft > 0 { startNote(&birds[k]) } else { startPhrase(&birds[k]) }
+                    }
+                } else {
+                    let t = Float(birds[k].notePos) / Float(birds[k].noteLen)
+                    birds[k].vib += twoPi * 24 / sr
+                    if birds[k].vib > twoPi { birds[k].vib -= twoPi }
+                    let f = (birds[k].f0 + (birds[k].f1 - birds[k].f0) * t) * (1 + birds[k].vibDepth * sinf(birds[k].vib))
+                    birds[k].phase += twoPi * f / sr
+                    if birds[k].phase > twoPi { birds[k].phase -= twoPi }
+                    let a = sinf(Float.pi * t)
+                    let env = a * a
+                    s = (sinf(birds[k].phase) + 0.08 * sinf(birds[k].phase * 2)) * env * (0.17 - 0.1 * birds[k].distance)
+                    birds[k].notePos += 1
+                    if birds[k].notePos >= birds[k].noteLen {
+                        birds[k].notesLeft -= 1
+                        birds[k].inGap = true
+                        if birds[k].notesLeft > 0 {
+                            switch birds[k].kind {
+                            case 0:
+                                birds[k].f0 = birds[k].f1
+                                birds[k].gap = Int(rng.range(0.03, 0.09) * sr)
+                            case 1:
+                                birds[k].gap = Int(rng.range(0.04, 0.07) * sr)
+                            default:
+                                birds[k].f0 = birds[k].f1
+                                birds[k].gap = Int(rng.range(0.1, 0.25) * sr)
+                            }
+                        } else {
+                            birds[k].gap = Int(rng.range(3, 11) * sr)
+                        }
                     }
                 }
+                if s != 0 || abs(birds[k].lp.z) > 1e-7 {
+                    let filtered = birds[k].lp.lp(s)
+                    outL += filtered * birds[k].gl
+                    outR += filtered * birds[k].gr
+                }
             }
-            out[i] = s
+            l[i] = outL
+            r[i] = outR
         }
     }
 }
 
 // MARK: - Coffee shop
 
+/// Distant conversation (voiced, formant-filtered babble from several talkers
+/// placed around the room), cups and saucers, and the low hum of a room.
 final class CafeCore: SoundCore {
-    private struct Voice {
-        var filter: SVF
+    private struct Talker {
+        var f1: SVF
+        var f2: SVF
+        var pitch: Float
+        var pitchPhase: Float = 0
+        var t1: Float = 500
+        var t2: Float = 1500
+        var c1: Float = 500
+        var c2: Float = 1500
         var env: Float = 0
         var target: Float = 0
-        var countdown: Int = 0
+        var syllable = 0
+        var speaking = true
+        var turn: Int
+        var gl: Float
+        var gr: Float
+        var wander: Wander
+    }
+
+    private struct Clink {
+        var env: Float = 0
+        var freq: Float = 3000
+        var p1: Float = 0, p2: Float = 0, p3: Float = 0
+        var decay: Float = 0.999
+        var gl: Float = 0.7, gr: Float = 0.7
     }
 
     private var rng: Rand
-    private var voices: [Voice]
-    private var room: OnePole
-    private var clinkEnv: Float = 0
-    private var clinkFreq: Float = 3000
-    private var clinkPhase: Float = 0
+    private var rl: Rand, rr: Rand
+    private var talkers: [Talker]
+    private var clinks: [Clink]
+    private var thudEnv: Float = 0
+    private var thudFilter: OnePole
+    private var thudGain: (l: Float, r: Float) = (0.7, 0.7)
+    private var roomL: OnePole, roomR: OnePole
+    private var tick = 0
+    private var nextClink = 0
     private let envCoef: Float
-    private let clinkDecay: Float
-    private let clinkRate: Float
+    private let thudDecay: Float
+    private let clinkRate: Float, thudRate: Float
     private let sr: Float
 
     init(sr: Float, seed: UInt64) {
-        rng = Rand(seed: seed)
         self.sr = sr
-        let centers: [Float] = [320, 560, 900, 1500]
-        voices = centers.map { Voice(filter: SVF(freq: $0, damping: 0.6, sr: sr)) }
-        room = OnePole(cutoff: 500, sr: sr)
-        envCoef = 1 - decayCoef(seconds: 0.03, sr: sr)
-        clinkDecay = decayCoef(seconds: 0.05, sr: sr)
-        clinkRate = 0.35 / sr
+        rng = Rand(seed: seed)
+        rl = Rand(seed: seed &+ 3)
+        rr = Rand(seed: seed &+ 9)
+        var setup = Rand(seed: seed &+ 77)
+        let positions: [Float] = [-0.8, -0.4, 0.1, 0.5, 0.85]
+        var made: [Talker] = []
+        for (idx, pos) in positions.enumerated() {
+            let g = panGains(pos)
+            made.append(Talker(f1: SVF(freq: 500, damping: 0.18, sr: sr),
+                               f2: SVF(freq: 1500, damping: 0.25, sr: sr),
+                               pitch: setup.range(95, 230),
+                               turn: Int(setup.range(0.2, 3) * sr),
+                               gl: g.l, gr: g.r,
+                               wander: Wander(hz: 0.6, sr: sr, seed: seed &+ UInt64(idx) &+ 40)))
+        }
+        talkers = made
+        clinks = Array(repeating: Clink(), count: 3)
+        thudFilter = OnePole(cutoff: 380, sr: sr)
+        roomL = OnePole(cutoff: 450, sr: sr)
+        roomR = OnePole(cutoff: 450, sr: sr)
+        envCoef = 1 - decayCoef(seconds: 0.055, sr: sr)
+        thudDecay = decayCoef(seconds: 0.05, sr: sr)
+        clinkRate = 0.14 / sr
+        thudRate = 0.06 / sr
     }
 
-    func fill(_ out: UnsafeMutablePointer<Float>, count: Int) {
+    func fill(_ l: UnsafeMutablePointer<Float>, _ r: UnsafeMutablePointer<Float>, count: Int) {
         let twoPi = 2 * Float.pi
         for i in 0..<count {
-            let w = rng.bipolar()
-            var s = room.lp(w) * 0.12
-            for v in 0..<voices.count {
-                voices[v].countdown -= 1
-                if voices[v].countdown <= 0 {
-                    voices[v].countdown = Int(rng.range(0.07, 0.28) * sr)
-                    voices[v].target = rng.chance(0.3) ? 0 : rng.unit()
+            tick += 1
+            let refresh = tick & 31 == 0
+            var outL = roomL.lp(rl.bipolar()) * 0.1
+            var outR = roomR.lp(rr.bipolar()) * 0.1
+
+            for t in 0..<talkers.count {
+                talkers[t].turn -= 1
+                if talkers[t].turn <= 0 {
+                    talkers[t].speaking.toggle()
+                    talkers[t].turn = Int((talkers[t].speaking ? rng.range(1.2, 4.5) : rng.range(0.8, 5)) * sr)
                 }
-                voices[v].env += (voices[v].target - voices[v].env) * envCoef
-                voices[v].filter.run(w)
-                s += voices[v].filter.band * voices[v].env * 0.9
+                talkers[t].syllable -= 1
+                if talkers[t].syllable <= 0 {
+                    talkers[t].syllable = Int(rng.range(0.07, 0.26) * sr)
+                    let voiced = talkers[t].speaking && !rng.chance(0.18)
+                    talkers[t].target = voiced ? rng.range(0.4, 1) : 0
+                    talkers[t].t1 = rng.range(300, 820)
+                    talkers[t].t2 = rng.range(900, 2300)
+                }
+                talkers[t].env += (talkers[t].target - talkers[t].env) * envCoef
+                if talkers[t].env < 0.002 && talkers[t].target == 0 { continue }
+
+                if refresh {
+                    talkers[t].c1 += (talkers[t].t1 - talkers[t].c1) * 0.2
+                    talkers[t].c2 += (talkers[t].t2 - talkers[t].c2) * 0.2
+                    talkers[t].f1.set(talkers[t].c1)
+                    talkers[t].f2.set(talkers[t].c2)
+                }
+                let inflect = 1 + 0.22 * talkers[t].wander.next()
+                talkers[t].pitchPhase += talkers[t].pitch * inflect / sr
+                if talkers[t].pitchPhase >= 1 { talkers[t].pitchPhase -= 1 }
+                let saw = talkers[t].pitchPhase * 2 - 1
+                let src = saw * 0.3 + rng.bipolar() * 0.7
+                talkers[t].f1.run(src)
+                talkers[t].f2.run(src)
+                let voice = (talkers[t].f1.band * 0.5 + talkers[t].f2.band * 0.25) * talkers[t].env * 0.5
+                outL += voice * talkers[t].gl
+                outR += voice * talkers[t].gr
             }
+
             if rng.chance(clinkRate) {
-                clinkEnv = 0.4 + 0.4 * rng.unit()
-                clinkFreq = rng.range(2700, 5200)
+                let c = nextClink
+                nextClink = (nextClink + 1) % clinks.count
+                clinks[c].env = 0.25 + 0.4 * rng.unit()
+                clinks[c].freq = rng.range(2000, 3800)
+                clinks[c].decay = decayCoef(seconds: rng.range(0.06, 0.16), sr: sr)
+                let g = panGains(rng.bipolar() * 0.9)
+                clinks[c].gl = g.l
+                clinks[c].gr = g.r
             }
-            if clinkEnv > 0.0005 {
-                clinkPhase += twoPi * clinkFreq / sr
-                if clinkPhase > twoPi { clinkPhase -= twoPi }
-                s += (sinf(clinkPhase) + 0.4 * sinf(clinkPhase * 1.51)) * clinkEnv * 0.08
-                clinkEnv *= clinkDecay
+            for c in 0..<clinks.count where clinks[c].env > 0.0005 {
+                clinks[c].p1 += twoPi * clinks[c].freq / sr
+                clinks[c].p2 += twoPi * clinks[c].freq * 2.76 / sr
+                clinks[c].p3 += twoPi * clinks[c].freq * 5.4 / sr
+                if clinks[c].p1 > twoPi { clinks[c].p1 -= twoPi }
+                if clinks[c].p2 > twoPi { clinks[c].p2 -= twoPi }
+                if clinks[c].p3 > twoPi { clinks[c].p3 -= twoPi }
+                let s = (sinf(clinks[c].p1) + 0.45 * sinf(clinks[c].p2) + 0.2 * sinf(clinks[c].p3)) * clinks[c].env * 0.07
+                clinks[c].env *= clinks[c].decay
+                outL += s * clinks[c].gl
+                outR += s * clinks[c].gr
             }
-            out[i] = s
+
+            if rng.chance(thudRate) {
+                thudEnv = 0.5 + 0.4 * rng.unit()
+                let g = panGains(rng.bipolar() * 0.8)
+                thudGain = (g.l, g.r)
+            }
+            if thudEnv > 0.0005 {
+                let s = thudFilter.lp(rng.bipolar()) * thudEnv * 0.35
+                thudEnv *= thudDecay
+                outL += s * thudGain.l
+                outR += s * thudGain.r
+            }
+            l[i] = outL
+            r[i] = outR
         }
     }
 }

@@ -36,19 +36,20 @@ public enum Sound: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
-    /// Loudness trim so every sound sits at a similar perceived level at the same slider position.
+    /// Loudness trim so every sound sits at the same perceived level (K-weighted, see `dspcheck calibrate`)
+    /// at the same slider position.
     var trim: Float {
         switch self {
-        case .rain: 0.49
-        case .thunder: 1.3
-        case .wind: 1.9
-        case .waves: 1.0
-        case .fire: 0.33
-        case .forest: 0.6
-        case .cafe: 0.5
-        case .white: 0.17
-        case .pink: 0.51
-        case .brown: 2.2
+        case .rain: 0.32
+        case .thunder: 1.27
+        case .wind: 1.03
+        case .waves: 0.66
+        case .fire: 0.45
+        case .forest: 0.73
+        case .cafe: 0.84
+        case .white: 0.06
+        case .pink: 0.27
+        case .brown: 1.05
         }
     }
 
@@ -69,4 +70,7 @@ public enum Sound: String, CaseIterable, Identifiable, Sendable {
     }
 
     public var trimValue: Float { trim }
+
+    /// Sounds in the same group sit together in the list.
+    public var isNoiseColor: Bool { self == .white || self == .pink || self == .brown }
 }

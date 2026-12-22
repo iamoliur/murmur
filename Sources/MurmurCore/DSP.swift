@@ -35,6 +35,10 @@ struct OnePole {
         a = 1 - expf(-2 * Float.pi * cutoff / sr)
     }
 
+    mutating func setCutoff(_ cutoff: Float, sr: Float) {
+        a = 1 - expf(-2 * Float.pi * min(cutoff, sr * 0.45) / sr)
+    }
+
     @inline(__always) mutating func lp(_ x: Float) -> Float {
         z += a * (x - z)
         return z
@@ -47,8 +51,8 @@ struct OnePole {
 struct SVF {
     var low: Float = 0
     var band: Float = 0
-    private var f: Float = 0
-    private let d: Float
+    private(set) var f: Float = 0
+    private var d: Float
     private let maxFreq: Float
     private let sr: Float
 
@@ -58,6 +62,10 @@ struct SVF {
         maxFreq = sr * 0.16
         set(freq)
     }
+
+    mutating func setDamping(_ damping: Float) { d = damping }
+
+    var isQuiet: Bool { abs(band) + abs(low) < 1e-6 }
 
     @inline(__always) mutating func set(_ freq: Float) {
         f = 2 * sinf(Float.pi * min(freq, maxFreq) / sr)
@@ -107,4 +115,46 @@ struct Osc {
 
 @inline(__always) func decayCoef(seconds: Float, sr: Float) -> Float {
     expf(-1 / (seconds * sr))
+}
+
+
+/// Smooth random control signal in about -1...1 that wanders at roughly `hz`.
+/// Used instead of sine LFOs so gusts, swells and flicker never repeat.
+struct Wander {
+    private var rng: Rand
+    private var a: Float
+    private var b: Float
+    private var t: Float
+    private let inc: Float
+
+    init(hz: Float, sr: Float, seed: UInt64) {
+        rng = Rand(seed: seed)
+        a = rng.bipolar()
+        b = rng.bipolar()
+        t = rng.unit()
+        inc = hz / sr
+    }
+
+    @inline(__always) mutating func next() -> Float {
+        t += inc
+        if t >= 1 {
+            t -= 1
+            a = b
+            b = rng.bipolar()
+        }
+        let s = t * t * (3 - 2 * t)
+        return a + (b - a) * s
+    }
+}
+
+/// Equal-power pan gains for a position in -1 (left) ... 1 (right).
+@inline(__always) func panGains(_ p: Float) -> (l: Float, r: Float) {
+    let a = (p + 1) * Float.pi / 4
+    return (cosf(a), sinf(a))
+}
+
+/// Smooth saturation: unity slope near zero, hard ceiling at +-1.
+@inline(__always) func softClip(_ x: Float) -> Float {
+    let c = max(-3, min(3, x))
+    return c * (27 + c * c) / (27 + 9 * c * c)
 }

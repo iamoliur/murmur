@@ -19,9 +19,14 @@ struct MurmurApp: App {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var debugWindow: NSWindow?
+    private var hotKey: HotKey?
 
     /// Developer aid: `MURMUR_WINDOW=1` shows the popover UI in a normal window for screenshots.
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Control-Option-Space toggles playback from anywhere.
+        hotKey = HotKey(keyCode: 49, modifiers: 0x1000 | 0x0800) {   // controlKey | optionKey
+            MainActor.assumeIsolated { AppModel.shared.togglePlayback() }
+        }
         guard ProcessInfo.processInfo.environment["MURMUR_WINDOW"] != nil else { return }
         MainActor.assumeIsolated {
             let host = NSHostingController(rootView: ContentView().environmentObject(AppModel.shared))
