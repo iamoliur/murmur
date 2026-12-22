@@ -12,6 +12,8 @@ BIN="$(swift build -c release --show-bin-path)/Murmur"
 
 rm -rf dist && mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/Murmur"
+cp -R Assets/Sounds "$APP/Contents/Resources/Sounds"
+cp Assets/CREDITS.md "$APP/Contents/Resources/CREDITS.md"
 
 # Icon
 ICONSET="$(mktemp -d)/Murmur.iconset"; mkdir -p "$ICONSET"

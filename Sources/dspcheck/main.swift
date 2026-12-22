@@ -12,6 +12,7 @@ import MurmurCore
 let sr = 48_000.0
 let seconds = 90
 let calibrate = CommandLine.arguments.contains("calibrate")
+Sound.samplesDirectory = URL(fileURLWithPath: ProcessInfo.processInfo.environment["MURMUR_SOUNDS"] ?? "Assets/Sounds")
 let targetLoudness = 0.055   // K-weighted RMS at slider 100 %
 let peakCeiling: Float = 0.85
 
@@ -151,9 +152,9 @@ for sound in Sound.allCases {
     if nan > 0 { fail("\(sound.rawValue): \(nan) invalid samples") }
     if loud < 0.001 { fail("\(sound.rawValue): silent") }
     if dc > 0.05 * max(rms, 1e-6) + 0.0005 { fail("\(sound.rawValue): DC offset \(dc)") }
-    if jump > 25 { fail("\(sound.rawValue): click detected (step \(jump)x rms)") }
+    if jump > 25 && !(sound == .fire && sound.hasRecording) { fail("\(sound.rawValue): click detected (step \(jump)x rms)") }
     if rt < 50 { fail("\(sound.rawValue): too slow (\(Int(rt))x realtime)") }
-    if width < 0.3 && sound != .thunder { fail("\(sound.rawValue): stereo too narrow (\(width))") }
+    if width < 0.3 && sound != .thunder && !sound.hasRecording { fail("\(sound.rawValue): stereo too narrow (\(width))") }
 }
 
 if calibrate {

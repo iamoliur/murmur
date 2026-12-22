@@ -5,7 +5,7 @@ A tiny, native macOS menu bar app for ambient sound. Mix rain, thunder, wind, wa
 Every sound is **synthesized live** by a small DSP engine, so there are no audio files, loops never repeat or click, the app is under 1 MB, and it idles at ~0% CPU.
 
 ## Features
-- 10 true-stereo sounds, synthesised live (no samples): rain, wind, waves, fire, thunder, forest, café, white / pink / brown noise
+- 10 sounds: rain, thunder, wind, waves, campfire, forest and coffee shop are looped real recordings (CC0, see CREDITS.md); white / pink / brown noise are generated
 - Per-sound sliders, master volume, and a Tone control (warm to bright)
 - Loudness-matched sounds with a peak limiter, so mixes never clip
 - Built-in mixes (Focus, Sleep, Storm, Beach, Forest, Fireside, Coffee Shop) plus your own saved mixes
@@ -15,7 +15,11 @@ Every sound is **synthesized live** by a small DSP engine, so there are no audio
 - Native SwiftUI, Apple Silicon, no dependencies, no network, no permissions
 
 ## Install
-Download `Murmur.dmg` from Releases, drag Murmur to Applications, then right-click and Open the first time (the build is ad-hoc signed, not notarized).
+Apple Silicon, macOS 14+. One line (installs to /Applications and opens it):
+```bash
+curl -fsSL https://raw.githubusercontent.com/iamoliur/murmur/main/install.sh | bash
+```
+Or download `Murmur.dmg` from [Releases](https://github.com/iamoliur/murmur/releases/latest), drag Murmur to Applications, then right-click it and choose Open the first time (the app is ad-hoc signed, not notarized). If macOS still blocks it: System Settings, Privacy & Security, Open Anyway.
 
 ## Build
 Requires macOS 14+ and Swift 5.9+ (Command Line Tools are enough).

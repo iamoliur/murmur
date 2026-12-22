@@ -1,6 +1,6 @@
 import Foundation
 
-/// Every sound Murmur can play. All are synthesized in real time.
+/// Every sound Murmur can play. Nature sounds are recorded loops; noise colours are synthesised.
 public enum Sound: String, CaseIterable, Identifiable, Sendable {
     case rain, thunder, wind, waves, fire, forest, cafe, white, pink, brown
 
@@ -40,20 +40,35 @@ public enum Sound: String, CaseIterable, Identifiable, Sendable {
     /// at the same slider position.
     var trim: Float {
         switch self {
-        case .rain: 0.32
-        case .thunder: 1.27
-        case .wind: 1.03
-        case .waves: 0.66
-        case .fire: 0.45
-        case .forest: 0.73
-        case .cafe: 0.54
+        case .rain: 1.17
+        case .thunder: 1.12
+        case .wind: 1.19
+        case .waves: 0.78
+        case .fire: 4.31
+        case .forest: 1.97
+        case .cafe: 1.98
         case .white: 0.06
         case .pink: 0.27
         case .brown: 1.05
         }
     }
 
+    /// Folder holding the recorded loops. Defaults to the app bundle's Resources/Sounds.
+    nonisolated(unsafe) public static var samplesDirectory: URL? =
+        Bundle.main.resourceURL?.appendingPathComponent("Sounds")
+
+    /// Nature and ambience come from real recordings when the loop is present;
+    /// the three noise colours (and any missing file) are synthesised.
+    public var hasRecording: Bool {
+        guard !isNoiseColor, let dir = Sound.samplesDirectory else { return false }
+        return FileManager.default.fileExists(atPath: dir.appendingPathComponent("\(rawValue).m4a").path)
+    }
+
     public func makeCore(sampleRate: Double, seed: UInt64) -> SoundCore {
+        if hasRecording, let dir = Sound.samplesDirectory,
+           let core = SampleCore(url: dir.appendingPathComponent("\(rawValue).m4a"), sampleRate: sampleRate, seed: seed) {
+            return core
+        }
         let sr = Float(sampleRate)
         switch self {
         case .rain: return RainCore(sr: sr, seed: seed)

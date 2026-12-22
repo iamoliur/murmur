@@ -1,4 +1,5 @@
 import Foundation
+import AVFoundation
 
 /// A stereo sound generator. Everything here runs on the audio thread:
 /// no allocation, no locks, no Objective-C.
@@ -771,5 +772,57 @@ final class CafeCore: SoundCore {
             l[i] = outL
             r[i] = outR
         }
+    }
+}
+
+// MARK: - Recorded loops
+
+/// Plays a pre-built seamless stereo loop (see scripts/make_loops.swift).
+/// Samples are held as 16-bit to keep seven loops under 60 MB of memory.
+final class SampleCore: SoundCore {
+    private let l: UnsafeMutablePointer<Int16>
+    private let r: UnsafeMutablePointer<Int16>
+    private let count: Int
+    private var pos: Int
+
+    init?(url: URL, sampleRate: Double, seed: UInt64) {
+        guard let file = try? AVAudioFile(forReading: url),
+              let target = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 2, interleaved: false),
+              let conv = AVAudioConverter(from: file.processingFormat, to: target),
+              let inBuf = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length)),
+              (try? file.read(into: inBuf)) != nil else { return nil }
+        let cap = AVAudioFrameCount(Double(file.length) * sampleRate / file.processingFormat.sampleRate) + 4096
+        guard let outBuf = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: cap) else { return nil }
+        var given = false
+        var err: NSError?
+        conv.convert(to: outBuf, error: &err) { _, status in
+            if given { status.pointee = .endOfStream; return nil }
+            given = true; status.pointee = .haveData; return inBuf
+        }
+        let n = Int(outBuf.frameLength)
+        guard err == nil, n > 1024, let data = outBuf.floatChannelData else { return nil }
+        count = n
+        l = .allocate(capacity: n)
+        r = .allocate(capacity: n)
+        for i in 0..<n {
+            l[i] = Int16(max(-1, min(1, data[0][i])) * 32767)
+            r[i] = Int16(max(-1, min(1, data[1][i])) * 32767)
+        }
+        var rng = Rand(seed: seed)
+        pos = Int(rng.unit() * Float(n - 1))
+    }
+
+    deinit { l.deallocate(); r.deallocate() }
+
+    func fill(_ outL: UnsafeMutablePointer<Float>, _ outR: UnsafeMutablePointer<Float>, count n: Int) {
+        let k: Float = 1.0 / 32768
+        var p = pos
+        for i in 0..<n {
+            outL[i] = Float(l[p]) * k
+            outR[i] = Float(r[p]) * k
+            p += 1
+            if p >= count { p = 0 }
+        }
+        pos = p
     }
 }
