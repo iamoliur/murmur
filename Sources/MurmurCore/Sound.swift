@@ -46,7 +46,7 @@ public enum Sound: String, CaseIterable, Identifiable, Sendable {
         case .waves: 0.66
         case .fire: 0.45
         case .forest: 0.73
-        case .cafe: 0.84
+        case .cafe: 0.54
         case .white: 0.06
         case .pink: 0.27
         case .brown: 1.05

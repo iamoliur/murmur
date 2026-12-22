@@ -635,6 +635,12 @@ final class CafeCore: SoundCore {
     private var thudGain: (l: Float, r: Float) = (0.7, 0.7)
     private var roomL: OnePole, roomR: OnePole
     private var tick = 0
+    private var steamEnv: Float = 0
+    private var steamTarget: Float = 0
+    private var steamLeft = 0
+    private var steamHp: OnePole
+    private var steamLp: OnePole
+    private var steamGain: (l: Float, r: Float) = (0.7, 0.7)
     private var nextClink = 0
     private let envCoef: Float
     private let thudDecay: Float
@@ -647,26 +653,28 @@ final class CafeCore: SoundCore {
         rl = Rand(seed: seed &+ 3)
         rr = Rand(seed: seed &+ 9)
         var setup = Rand(seed: seed &+ 77)
-        let positions: [Float] = [-0.8, -0.4, 0.1, 0.5, 0.85]
+        let positions: [Float] = [-0.85, -0.55, -0.25, 0.05, 0.3, 0.55, 0.8, 0.95]
         var made: [Talker] = []
         for (idx, pos) in positions.enumerated() {
             let g = panGains(pos)
             made.append(Talker(f1: SVF(freq: 500, damping: 0.18, sr: sr),
                                f2: SVF(freq: 1500, damping: 0.25, sr: sr),
-                               pitch: setup.range(95, 230),
+                               pitch: setup.range(90, 250),
                                turn: Int(setup.range(0.2, 3) * sr),
                                gl: g.l, gr: g.r,
                                wander: Wander(hz: 0.6, sr: sr, seed: seed &+ UInt64(idx) &+ 40)))
         }
         talkers = made
         clinks = Array(repeating: Clink(), count: 3)
+        steamHp = OnePole(cutoff: 2500, sr: sr)
+        steamLp = OnePole(cutoff: 7000, sr: sr)
         thudFilter = OnePole(cutoff: 380, sr: sr)
         roomL = OnePole(cutoff: 450, sr: sr)
         roomR = OnePole(cutoff: 450, sr: sr)
         envCoef = 1 - decayCoef(seconds: 0.055, sr: sr)
         thudDecay = decayCoef(seconds: 0.05, sr: sr)
-        clinkRate = 0.14 / sr
-        thudRate = 0.06 / sr
+        clinkRate = 0.28 / sr
+        thudRate = 0.12 / sr
     }
 
     func fill(_ l: UnsafeMutablePointer<Float>, _ r: UnsafeMutablePointer<Float>, count: Int) {
@@ -681,7 +689,7 @@ final class CafeCore: SoundCore {
                 talkers[t].turn -= 1
                 if talkers[t].turn <= 0 {
                     talkers[t].speaking.toggle()
-                    talkers[t].turn = Int((talkers[t].speaking ? rng.range(1.2, 4.5) : rng.range(0.8, 5)) * sr)
+                    talkers[t].turn = Int((talkers[t].speaking ? rng.range(1.5, 5) : rng.range(0.3, 2)) * sr)
                 }
                 talkers[t].syllable -= 1
                 if talkers[t].syllable <= 0 {
@@ -704,10 +712,10 @@ final class CafeCore: SoundCore {
                 talkers[t].pitchPhase += talkers[t].pitch * inflect / sr
                 if talkers[t].pitchPhase >= 1 { talkers[t].pitchPhase -= 1 }
                 let saw = talkers[t].pitchPhase * 2 - 1
-                let src = saw * 0.3 + rng.bipolar() * 0.7
+                let src = saw * 0.55 + rng.bipolar() * 0.45
                 talkers[t].f1.run(src)
                 talkers[t].f2.run(src)
-                let voice = (talkers[t].f1.band * 0.5 + talkers[t].f2.band * 0.25) * talkers[t].env * 0.5
+                let voice = (talkers[t].f1.band * 0.5 + talkers[t].f2.band * 0.25) * talkers[t].env * 0.42
                 outL += voice * talkers[t].gl
                 outR += voice * talkers[t].gr
             }
@@ -733,6 +741,20 @@ final class CafeCore: SoundCore {
                 clinks[c].env *= clinks[c].decay
                 outL += s * clinks[c].gl
                 outR += s * clinks[c].gr
+            }
+
+            if steamLeft > 0 { steamLeft -= 1; if steamLeft == 0 { steamTarget = 0 } }
+            else if rng.chance(0.04 / sr) {
+                steamLeft = Int(rng.range(1.5, 4) * sr)
+                steamTarget = rng.range(0.5, 1)
+                let g = panGains(rng.bipolar() * 0.8)
+                steamGain = (g.l, g.r)
+            }
+            steamEnv += (steamTarget - steamEnv) * (steamTarget > 0 ? 0.00008 : 0.00012)
+            if steamEnv > 0.001 {
+                let s = steamLp.lp(steamHp.hp(rng.bipolar())) * steamEnv * 0.08
+                outL += s * steamGain.l
+                outR += s * steamGain.r
             }
 
             if rng.chance(thudRate) {
